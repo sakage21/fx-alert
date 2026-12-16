@@ -20,6 +20,10 @@ const WEBHOOK_TIMEOUT_MS = 15000;
 const USER_AGENT = "Mozilla/5.0 (compatible; fx-alert/1.0)";
 const YAHOO_HOSTS = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
 const FXRATES_URL = "https://api.fxratesapi.com/latest?base=USD&currencies=JPY";
+const CLOSE5M_SECONDS = 5 * 60;          // 5分足
+const CLOSE5M_SETTLE_SECONDS = 20;      // 確定直後は Yahoo の足がまだ更新中のことがあるので少し待つ
+const CLOSE5M_MAX_AGE_SECONDS = 15 * 60; // 確定足がこれより古ければ判定しない
+const TRIGGER_CLOSE5M = "close5m";
 
 // ---------- time helpers (JST) ----------
 function jstParts(ms) {
@@ -88,6 +92,57 @@ async function fetchYahoo(host, nowMs) {
   return { price, time, bars };
 }
 
+function isClose5m(lv) {
+  return !!lv && typeof lv === "object" && String(lv.trigger || "").trim().toLowerCase() === TRIGGER_CLOSE5M;
+}
+
+// Yahoo の5分足。確定済みの足（開始時刻が5分境界ちょうど、開始+5分+余裕 <= 現在）だけを返す。
+// 末尾には現在値の点が5分境界でない時刻で付くことがあるので、境界ちょうどの足だけを使う。
+async function fetchYahoo5m(host, nowMs) {
+  const url = `https://${host}/v8/finance/chart/JPY=X?interval=5m&range=1d`;
+  const data = await getJson(url);
+  const result = data?.chart?.result?.[0];
+  if (!result) throw new Error("no-result");
+  const ts = result.timestamp || [];
+  const q = result.indicators?.quote?.[0] || {};
+  const bars = [];
+  for (let i = 0; i < ts.length; i++) {
+    if (ts[i] == null || ts[i] % CLOSE5M_SECONDS !== 0) continue;
+    const c = q.close?.[i];
+    if (c == null) continue;
+    const t = ts[i] * 1000;
+    if (t + (CLOSE5M_SECONDS + CLOSE5M_SETTLE_SECONDS) * 1000 > nowMs) continue; // まだ確定していない
+    bars.push({ t, open: +(q.open?.[i] ?? c), high: +(q.high?.[i] ?? c), low: +(q.low?.[i] ?? c), close: +c });
+  }
+  if (!bars.length) throw new Error("no-closed-bars");
+  bars.sort((a, b) => a.t - b.t);
+  return bars;
+}
+
+async function fetchClosed5m(nowMs) {
+  const errors = [];
+  for (const host of YAHOO_HOSTS) {
+    try {
+      const bars = await fetchYahoo5m(host, nowMs);
+      return { bars, source: host.startsWith("query1") ? "yahoo-5m" : "yahoo-q2-5m", errors };
+    } catch (e) {
+      errors.push(`${host.split(".")[0]}-5m:${e?.message || e?.name || "error"}`);
+    }
+  }
+  return { bars: null, errors };
+}
+
+// 確定した5分足の終値で判定（3銭手前の余裕は付けない）
+function close5mHit(level, bar) {
+  const target = Number(level.price);
+  if (!Number.isFinite(target)) return false;
+  const dir = String(level.direction || "").trim().toLowerCase();
+  const c = r3(bar.close);
+  if (dir === "above") return c >= target;
+  if (dir === "below") return c <= target;
+  return false;
+}
+
 async function fetchFxrates() {
   const data = await getJson(FXRATES_URL);
   const price = data?.rates?.JPY, ts = data?.timestamp;
@@ -132,6 +187,9 @@ function validateLevels(data) {
     if (!("price" in lv) || !("direction" in lv)) return `levels[${i}] に price または direction がありません`;
     if (!["above", "below"].includes(String(lv.direction).trim().toLowerCase())) return `levels[${i}] の direction が不正`;
     if (!Number.isFinite(Number(lv.price))) return `levels[${i}] の price が数値ではありません`;
+    if ("trigger" in lv && lv.trigger != null && !["price", TRIGGER_CLOSE5M].includes(String(lv.trigger).trim().toLowerCase())) {
+      return `levels[${i}] の trigger は price か close5m にしてください`;
+    }
   }
   return null;
 }
@@ -244,8 +302,40 @@ export class Watcher extends DurableObject {
     const candidates = [];
     const lvList = (levels && Array.isArray(levels.levels)) ? levels.levels : [];
     for (const lv of lvList) {
+      if (isClose5m(lv)) continue; // 5分足確定で判定する（下で別処理）
       if (lv && typeof lv === "object" && "price" in lv && "direction" in lv && levelTouched(lv, high, low)) {
         candidates.push(["level", lv]);
+      }
+    }
+
+    // close5m: 直近の確定した5分足の終値が level の向きに越えていれば発火
+    const c5Levels = lvList.filter((lv) => isClose5m(lv) && "price" in lv && "direction" in lv);
+    const c5Info = new Map(); // level object -> candle
+    if (c5Levels.length) {
+      const c5 = await fetchClosed5m(nowMs);
+      out.close5m_errors = c5.errors;
+      if (c5.bars) {
+        let bars = c5.bars;
+        if (test && atMs) bars = bars.filter((b) => b.t + CLOSE5M_SECONDS * 1000 <= nowMs);
+        const last = bars[bars.length - 1];
+        if (last) {
+          const closeTime = last.t + CLOSE5M_SECONDS * 1000;
+          const c5age = Math.round((nowMs - closeTime) / 1000);
+          out.close5m = { source: c5.source, candle_start: toIso(last.t), candle_close_time: toIso(closeTime), open: r3(last.open), high: r3(last.high), low: r3(last.low), close: r3(last.close), age_sec: c5age, levels: c5Levels.map((lv) => lv.id ?? null) };
+          if (c5age <= CLOSE5M_MAX_AGE_SECONDS) {
+            for (const lv of c5Levels) {
+              if (close5mHit(lv, last)) { candidates.push(["level", lv]); c5Info.set(lv, last); }
+            }
+            // 書かれた順に並べ直す（close5m も元の順番で扱う）
+            candidates.sort((a, b) => {
+              const ia = a[0] === "level" ? lvList.indexOf(a[1]) : lvList.length;
+              const ib = b[0] === "level" ? lvList.indexOf(b[1]) : lvList.length;
+              return ia - ib;
+            });
+          } else {
+            out.close5m.skipped = "stale";
+          }
+        }
       }
     }
     const spikeCfg = (levels && levels.spike) || {};
@@ -280,6 +370,13 @@ export class Watcher extends DurableObject {
     let payload;
     if (typ === "level") {
       payload = { type: "level", level: obj, price: r3(q.price), source: q.source, time: toIso(nowMs) };
+      if (c5Info.has(obj)) {
+        const b = c5Info.get(obj);
+        const ct = b.t + CLOSE5M_SECONDS * 1000;
+        payload.trigger = TRIGGER_CLOSE5M;
+        payload.candle = { interval: "5m", start: toIso(b.t), close_time: toIso(ct), open: r3(b.open), high: r3(b.high), low: r3(b.low), close: r3(b.close) };
+        payload.note = `5分足確定で発火: ${toIso(b.t).slice(11, 16)}〜${toIso(ct).slice(11, 16)} JST の足の終値 ${r3(b.close).toFixed(3)}（監視 ${obj.price} ${obj.direction}）。Yahoo は画面と1〜3銭ずれるので、画面チャートで確定足の実体を確認してから判断する。`;
+      }
     } else {
       payload = { type: "spike", price: r3(q.price), move_pips: Math.round(obj.move_pips * 10) / 10, high: r3(obj.high), low: r3(obj.low), minutes: spikeMin, source: q.source, time: toIso(nowMs) };
     }
@@ -314,6 +411,7 @@ export class Watcher extends DurableObject {
       detail = { move_pips: Math.round(obj.move_pips * 10) / 10, high: obj.high, low: obj.low, price: r3(q.price) };
     } else {
       detail = { id: obj.id ?? null, price: obj.price };
+      if (payload.trigger === TRIGGER_CLOSE5M) detail = { ...detail, trigger: TRIGGER_CLOSE5M, candle_start: payload.candle.start, candle_close: payload.candle.close };
       if (obj.id != null && levels) {
         levels.levels = levels.levels.filter((lv) => String(lv.id) !== String(obj.id));
         levels.updated = nowIso;

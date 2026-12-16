@@ -73,3 +73,21 @@ git pull --rebase origin main
 export PATH=$HOME/.local/bin:$PATH
 cd /workspace/fx-alert-cf && wrangler deploy
 ```
+
+## 5分足の確定で発火する監視（trigger: close5m）2026-12-16 追加
+
+levels の各項目に任意の `"trigger": "close5m"` を付けられます。付けない、または `"price"` のときは従来どおりの価格到達判定（3銭手前、前回確認以降の高値・安値）です。`price` / `close5m` 以外の値は PUT /levels が 400 で拒否します。
+
+- close5m の監視は、Yahoo `JPY=X` の5分足（`interval=5m&range=1d`、query1 → query2）を取り、**直近の確定した5分足1本**の終値で判定します。above は終値 ≥ price、below は終値 ≤ price。3銭手前の余裕は付けません。
+- 確定の扱い: 開始時刻が5分境界ちょうどの足だけを使い（末尾に付く現在値の点は除外）、開始+5分+20秒を過ぎた足を確定とみなします。確定足の確定時刻が15分より古ければ判定しません。
+- Cron は毎分（毎分33秒ごろ）なので、足の確定から通知まではおおむね30〜90秒です。確定の20秒後より前に確認が来た分は次の分に回ります。
+- 5分足の取得に失敗しても、従来の価格監視と急変動の判定はそのまま動きます。
+- 発火したら従来と同じく、その監視を levels から消して1回だけ通知します。1回の確認で送るのは1件で、順番は書かれた順です。
+- 通知の中身には従来の項目に加えて `trigger: "close5m"`、`candle`（`start`・`close_time`・`open`・`high`・`low`・`close`）、`note`（足の時刻と終値の説明）が入ります。発火履歴にも `trigger`・`candle_start`・`candle_close` を残します。
+- Yahoo の値は画面と1〜3銭ずれるので、起きた側は画面チャートで同じ足の実体を確かめてから判断します。
+- 注意: 判定するのは直近の確定足1本だけです。確定足が条件を満たした次の足が条件を外れて確定すると、その間に通知できなかった場合は鳴りません。
+- 確認: `POST /run`（送信・保存なし）の結果に `close5m`（判定に使った確定足）が出ます。
+
+```json
+{ "id": "brk-1216a", "price": 162.17, "direction": "above", "trigger": "close5m", "note": "…" }
+```
